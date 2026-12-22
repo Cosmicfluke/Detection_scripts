@@ -13,11 +13,29 @@ Run as Administrator (or as SYSTEM through an RMM). Some checks report
     powershell.exe -ExecutionPolicy Bypass -File .\Windows-Baseline-Audit.ps1
     powershell.exe -ExecutionPolicy Bypass -File .\Windows-Baseline-Audit.ps1 -JsonPath C:\Temp\baseline.json
 
-Exit 0 = every check passed
-Exit 1 = one or more checks failed, read the output
+Exit 0 = nothing failed at or above the -FailOn severity (default Medium)
+Exit 1 = one or more checks failed at or above it, read the output
 
-The output describes this machine's weaknesses. Store and share it as you
-would any other sensitive report.
+NINJAONE
+  Add it to the Automation Library as a PowerShell script, run as System.
+
+  Optional script variables (each overrides the matching parameter):
+    maxPatchAgeDays   Integer    default 40
+    maxLocalAdmins    Integer    default 3
+    failOn            Drop-down  High / Medium / Low, default Medium
+    statusField       Text       custom field name, default baselineAuditStatus
+    detailsField      Text       custom field name, default baselineAuditDetails
+
+  Optional device custom fields, with Automations set to Read/Write:
+    baselineAuditStatus    Text        one-line result, e.g. "FAIL | High 1, Medium 2, Low 3 | 2026-12-22 11:50"
+    baselineAuditDetails   Multi-line  the failed checks and their fixes
+
+  The fields are skipped if they do not exist; the script still runs.
+  Alert with a Script Result condition on a non-zero exit code, or with a
+  custom field condition on baselineAuditStatus containing "FAIL".
+
+The output describes this machine's weaknesses and lists local admin
+account names. Store and share it as you would any other sensitive report.
 
 Author: Kushal Bhandari
 #>
@@ -31,8 +49,26 @@ param(
     [int]$MaxPatchAgeDays = 40,
 
     # Flag the local Administrators group if it has more members than this.
-    [int]$MaxLocalAdmins = 3
+    [int]$MaxLocalAdmins = 3,
+
+    # Lowest severity that makes the script exit 1.
+    [ValidateSet('High', 'Medium', 'Low')]
+    [string]$FailOn = 'Medium',
+
+    # NinjaOne custom field names for the summary and the details.
+    [string]$StatusField = 'baselineAuditStatus',
+    [string]$DetailsField = 'baselineAuditDetails'
 )
+
+# NinjaOne passes script variables as environment variables, always as
+# strings, and sends an empty string when a variable is left blank.
+if ($env:maxPatchAgeDays -match '^\d+$') { $MaxPatchAgeDays = [int]$env:maxPatchAgeDays }
+if ($env:maxLocalAdmins -match '^\d+$') { $MaxLocalAdmins = [int]$env:maxLocalAdmins }
+if ($env:failOn -match '^(?i)(High|Medium|Low)$') {
+    $FailOn = $env:failOn.Substring(0, 1).ToUpper() + $env:failOn.Substring(1).ToLower()
+}
+if ($env:statusField) { $StatusField = $env:statusField.Trim() }
+if ($env:detailsField) { $DetailsField = $env:detailsField.Trim() }
 
 # RMMs often start scripts in a 32-bit host on a 64-bit machine, which hides
 # some cmdlets and registry keys. Relaunch in the real 64-bit engine.
@@ -77,6 +113,45 @@ function Get-RegValue {
     } catch {
         return $null
     }
+}
+
+# Write a value to a NinjaOne device custom field. Uses the agent's cmdlet
+# when it is loaded and falls back to ninjarmm-cli.exe. Returns $true on
+# success. Outside NinjaOne it does nothing and returns $false.
+function Set-NinjaField {
+    param([string]$Name, [string]$Value)
+
+    if (-not $Name) { return $false }
+
+    if (Get-Command 'Ninja-Property-Set' -ErrorAction SilentlyContinue) {
+        try {
+            Ninja-Property-Set $Name $Value -ErrorAction Stop | Out-Null
+            return $true
+        } catch {
+            Write-Output "[NOTE] Could not write custom field '$Name': $($_.Exception.Message)"
+            return $false
+        }
+    }
+
+    $cli = $env:NINJARMMCLI
+    if (-not $cli) { $cli = Join-Path $env:ProgramData 'NinjaRMMAgent\ninjarmm-cli.exe' }
+    if (Test-Path -LiteralPath $cli -PathType Leaf -ErrorAction SilentlyContinue) {
+        # The CLI takes the value as one argument, so flatten line breaks.
+        $flat = ($Value -replace '\r?\n', ' | ')
+        try {
+            $cliOutput = & $cli set $Name $flat 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Write-Output "[NOTE] Could not write custom field '$Name': $cliOutput"
+                return $false
+            }
+            return $true
+        } catch {
+            Write-Output "[NOTE] Could not write custom field '$Name': $($_.Exception.Message)"
+            return $false
+        }
+    }
+
+    return $false
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -406,6 +481,40 @@ $skipCount = @($results | Where-Object { $_.Status -eq 'SKIP' }).Count
 Write-Output ""
 Write-Output "=== Summary: $passCount passed, $($failed.Count) failed, $skipCount skipped ==="
 
+# Only failures at or above -FailOn make the run count as failed.
+$threshold = $severityOrder[$FailOn]
+$blocking = @($failed | Where-Object { $severityOrder[$_.Severity] -le $threshold })
+$highCount = @($failed | Where-Object { $_.Severity -eq 'High' }).Count
+$mediumCount = @($failed | Where-Object { $_.Severity -eq 'Medium' }).Count
+$lowCount = @($failed | Where-Object { $_.Severity -eq 'Low' }).Count
+
+$verdict = 'PASS'
+if ($blocking.Count -gt 0) { $verdict = 'FAIL' }
+Write-Output "Result: $verdict (fails on $FailOn and above)"
+
+# ------------------------------------------------------------
+# NinjaOne custom fields
+# ------------------------------------------------------------
+$statusLine = "$verdict | High $highCount, Medium $mediumCount, Low $lowCount | $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+
+if ($failed.Count -gt 0) {
+    $detailLines = foreach ($r in $failed) {
+        "[$($r.Severity.ToUpper())] $($r.Check): $($r.Detail) Fix: $($r.Fix)"
+    }
+    $detailText = $detailLines -join "`n"
+} else {
+    $detailText = 'All checks passed.'
+}
+# Multi-line fields hold 10,000 characters.
+if ($detailText.Length -gt 9500) { $detailText = $detailText.Substring(0, 9500) + "`n(truncated)" }
+
+if (Set-NinjaField -Name $StatusField -Value $statusLine) {
+    Write-Output "Custom field '$StatusField' updated."
+}
+if (Set-NinjaField -Name $DetailsField -Value $detailText) {
+    Write-Output "Custom field '$DetailsField' updated."
+}
+
 if ($JsonPath) {
     try {
         [pscustomobject]@{
@@ -420,4 +529,4 @@ if ($JsonPath) {
     }
 }
 
-if ($failed.Count -gt 0) { exit 1 } else { exit 0 }
+if ($blocking.Count -gt 0) { exit 1 } else { exit 0 }
