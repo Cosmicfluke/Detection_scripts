@@ -124,13 +124,25 @@ function Set-NinjaField {
     if (-not $Name) { return $false }
 
     if (Get-Command 'Ninja-Property-Set' -ErrorAction SilentlyContinue) {
+        # The cmdlet reports failures as non-terminating errors that ignore
+        # -ErrorAction Stop, so capture its error stream and inspect it.
+        $setError = $null
         try {
-            Ninja-Property-Set $Name $Value -ErrorAction Stop | Out-Null
-            return $true
+            $setOutput = Ninja-Property-Set $Name $Value 2>&1
+            $setError = @($setOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) | Select-Object -First 1
         } catch {
-            Write-Output "[NOTE] Could not write custom field '$Name': $($_.Exception.Message)"
+            $setError = $_
+        }
+        if ($setError) {
+            $reason = ([string]$setError.Exception.Message).Trim()
+            if ($reason -match '(?i)unable to find the specified field') {
+                Write-Output "[NOTE] Custom field '$Name' does not exist in NinjaOne, so it was not updated. Create it (Automations: Read/Write) or ignore this note."
+            } else {
+                Write-Output "[NOTE] Could not write custom field '$Name': $reason"
+            }
             return $false
         }
+        return $true
     }
 
     $cli = $env:NINJARMMCLI
