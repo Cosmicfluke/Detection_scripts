@@ -1,3 +1,0 @@
-Checks whether the free, built-in Windows protections are switched on:
-antivirus, firewall, disk encryption, patching, remote access and a few
-account settings. It is for machines with no paid security tooling.
